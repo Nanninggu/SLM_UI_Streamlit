@@ -5,14 +5,130 @@ import re
 import threading
 from upload import show_upload_ui
 from langgraph_monitor import show_langgraph_monitor
+from ai_agent import show_ai_agent
 
 API_BASE = "http://localhost:8080/api/chat"
 LANGCHAIN_ENDPOINT = "http://localhost:8080/api/chat/ask-langchain"
+STREAMING_ENDPOINT = "http://localhost:8080/api/chat/ask/stream"
 
 
 def add_newline_before_numbered_list(text):
     # "1. ", "2. ", ... 앞에 개행 추가 (이미 줄 시작이면 중복 방지)
     return re.sub(r'(?<!^)(?<!\n)(\d+\.)\s', r'\n\1 ', text)
+
+
+def stream_chat_response(question, tenant_id=None, collection_id=None):
+    """스트리밍 채팅 응답을 처리하는 함수"""
+    import json
+    
+    # 요청 데이터 구성
+    request_data = {"question": question}
+    if tenant_id:
+        request_data["tenantId"] = tenant_id
+    if collection_id:
+        request_data["collectionId"] = collection_id
+    
+    print(f"🔍 스트리밍 요청 시작: {question}")
+    
+    try:
+        # 스트리밍 요청
+        response = requests.post(
+            STREAMING_ENDPOINT,
+            json=request_data,
+            headers={"Content-Type": "application/json"},
+            stream=True,
+            timeout=300
+        )
+        
+        print(f"📊 응답 상태 코드: {response.status_code}")
+        
+        if response.status_code != 200:
+            error_text = response.text
+            print(f"❌ HTTP 오류 응답: {error_text}")
+            yield {"success": False, "error": f"HTTP 오류: {response.status_code} - {error_text}"}
+            return
+        
+        # 스트리밍 데이터 처리
+        line_count = 0
+        yield_count = 0
+        data_line_count = 0
+        
+        for line in response.iter_lines():
+            if line:
+                line_count += 1
+                line_str = line.decode('utf-8')
+                print(f"📝 라인 {line_count}: {line_str}")
+                
+                # SSE 형식 처리 - data: 라인만 처리
+                if line_str.startswith('data:'):
+                    data_line_count += 1
+                    print(f"🎯 data: 라인 발견! (#{data_line_count})")
+                    try:
+                        # "data:" 제거 (공백 포함)
+                        json_str = line_str[5:].strip()
+                        data = json.loads(json_str)
+                        print(f"✅ 파싱된 데이터: {data}")
+                        
+                        # 모든 데이터를 yield (이벤트 타입 무시)
+                        yield data
+                        yield_count += 1
+                        print(f"📤 데이터 yield 완료! (총 {yield_count}개)")
+                            
+                    except json.JSONDecodeError as e:
+                        print(f"❌ JSON 파싱 오류: {e}, 원본: {line_str}")
+                        continue
+                else:
+                    print(f"❓ data: 라인이 아님: {line_str}")
+        
+        print(f"🏁 스트리밍 완료, 총 {line_count}개 라인 처리, {data_line_count}개 data: 라인, {yield_count}개 데이터 yield")
+                        
+    except Exception as e:
+        print(f"💥 스트리밍 처리 중 오류: {str(e)}")
+        yield {"success": False, "error": f"스트리밍 처리 중 오류: {str(e)}"}
+
+
+def test_streaming_endpoint():
+    """스트리밍 엔드포인트 테스트"""
+    import json
+    
+    try:
+        print("🧪 스트리밍 엔드포인트 테스트 시작")
+        response = requests.post(
+            STREAMING_ENDPOINT,
+            json={"question": "안녕하세요"},
+            headers={"Content-Type": "application/json"},
+            stream=True,
+            timeout=30
+        )
+        print(f"📊 테스트 응답 상태: {response.status_code}")
+        print(f"📋 테스트 응답 헤더: {dict(response.headers)}")
+        
+        # 전체 응답을 읽어보기
+        line_count = 0
+        for line in response.iter_lines():
+            line_count += 1
+            if line:
+                line_str = line.decode('utf-8')
+                print(f"📝 테스트 라인 {line_count}: {line_str}")
+                
+                # SSE 형식 처리
+                if line_str.startswith('data:'):
+                    try:
+                        json_str = line_str[5:].strip()  # "data:" 제거 후 공백 제거
+                        data = json.loads(json_str)
+                        print(f"✅ SSE 데이터 파싱 성공: {data}")
+                    except json.JSONDecodeError:
+                        print(f"❌ SSE 데이터 파싱 실패: {line_str}")
+                elif line_str.startswith('event:'):
+                    print(f"📢 이벤트: {line_str}")
+                else:
+                    print(f"❓ 알 수 없는 형식: {line_str}")
+        
+        print(f"🏁 테스트 완료, 총 {line_count}개 라인 처리")
+        return line_count > 0
+    except Exception as e:
+        print(f"❌ 테스트 실패: {e}")
+        return False
 
 
 # Gemini-inspired CSS styling
@@ -612,6 +728,108 @@ st.markdown("""
         margin-top: 0.5rem;
         min-height: 1.2em;
     }
+
+    /* 스트리밍 응답을 위한 스타일 */
+    .streaming-response {
+        background: #ffffff;
+        backdrop-filter: blur(20px);
+        border-radius: 20px;
+        padding: 2rem;
+        margin-top: 1.5rem;
+        font-size: 1.1rem;
+        color: #202124;
+        box-shadow: 0 8px 32px rgba(66, 133, 244, 0.15);
+        border: 2px solid rgba(66, 133, 244, 0.2);
+        line-height: 1.7;
+        word-break: keep-all;
+        font-family: 'Inter', sans-serif;
+        position: relative;
+        overflow: hidden;
+        min-height: 100px;
+        animation: streamingGlow 2s ease-in-out infinite alternate;
+    }
+
+    .streaming-response::before {
+        content: '';
+        position: absolute;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 4px;
+        background: linear-gradient(90deg, #4285f4, #1a73e8, #4285f4);
+        background-size: 200% 100%;
+        animation: shimmer 2s infinite;
+    }
+
+    .streaming-text {
+        position: relative;
+        overflow: hidden;
+        white-space: pre-wrap;
+    }
+
+    .streaming-text::after {
+        content: '|';
+        color: #4285f4;
+        animation: blink 1s infinite;
+        font-weight: bold;
+    }
+
+    .streaming-text.no-cursor::after {
+        display: none;
+    }
+
+    @keyframes blink {
+        0%, 50% { opacity: 1; }
+        51%, 100% { opacity: 0; }
+    }
+
+    /* 스트리밍 상태 표시 */
+    .streaming-status {
+        background: rgba(66, 133, 244, 0.1);
+        border: 1px solid rgba(66, 133, 244, 0.3);
+        border-radius: 12px;
+        padding: 1rem;
+        margin: 1rem 0;
+        text-align: center;
+        color: #1a73e8;
+        font-weight: 500;
+    }
+
+    .streaming-status.searching {
+        background: rgba(52, 168, 83, 0.1);
+        border-color: rgba(52, 168, 83, 0.3);
+        color: #34a853;
+    }
+
+    .streaming-status.generating {
+        background: rgba(255, 193, 7, 0.1);
+        border-color: rgba(255, 193, 7, 0.3);
+        color: #f57c00;
+    }
+
+    .streaming-status.completed {
+        background: rgba(52, 168, 83, 0.1);
+        border-color: rgba(52, 168, 83, 0.3);
+        color: #34a853;
+    }
+
+    .streaming-status.error {
+        background: rgba(234, 67, 53, 0.1);
+        border-color: rgba(234, 67, 53, 0.3);
+        color: #ea4335;
+    }
+
+    /* 스트리밍 글로우 애니메이션 */
+    @keyframes streamingGlow {
+        0% {
+            box-shadow: 0 8px 32px rgba(66, 133, 244, 0.15);
+            border-color: rgba(66, 133, 244, 0.2);
+        }
+        100% {
+            box-shadow: 0 8px 32px rgba(66, 133, 244, 0.25);
+            border-color: rgba(66, 133, 244, 0.3);
+        }
+    }
     </style>
 """, unsafe_allow_html=True)
 
@@ -636,15 +854,42 @@ if 'typing_text' not in st.session_state:
     st.session_state.typing_text = ""
 
 # Enhanced tabs with Gemini styling
-tab1, tab2, tab3 = st.tabs(["💬 AI Chat", "⬆️ Document Upload", "🔗 LangGraph 모니터링"])
+tab1, tab2, tab3, tab4 = st.tabs(["💬 AI Chat", "⬆️ Document Upload", "🔗 LangGraph 모니터링", "🤖 AI Agent"])
 
 with tab1:
     st.markdown("""
     <div class="gemini-card">
-        <h3 style="color: #1a73e8; margin-bottom: 1rem; font-weight: 600;">💭 Ask AI Assistant</h3>
-        <p style="color: #5f6368; margin-bottom: 1.5rem; font-size: 1rem;">Ask questions about your documents or get AI-powered insights</p>
+        <h3 style="color: #1a73e8; margin-bottom: 1rem; font-weight: 600;">💭 AI Assistant (실시간 스트리밍)</h3>
+        <p style="color: #5f6368; margin-bottom: 1.5rem; font-size: 1rem;">문서에 대해 질문하고 AI의 실시간 답변을 받아보세요</p>
+        <div style="background: rgba(66, 133, 244, 0.1); border: 1px solid rgba(66, 133, 244, 0.3); border-radius: 8px; padding: 0.75rem; margin-bottom: 1rem;">
+            <div style="display: flex; align-items: center; color: #1a73e8; font-weight: 500;">
+                <span style="margin-right: 0.5rem;">🌊</span>
+                <span>실시간 스트리밍 모드 활성화</span>
+            </div>
+        </div>
     </div>
     """, unsafe_allow_html=True)
+
+    # 고급 설정 옵션
+    with st.expander("⚙️ 고급 설정", expanded=False):
+        col1, col2 = st.columns(2)
+        with col1:
+            tenant_id = st.text_input("테넌트 ID (선택사항)", value="", key="streaming_tenant_id", 
+                                    help="특정 테넌트의 데이터를 사용하려면 입력하세요")
+        with col2:
+            collection_id = st.text_input("컬렉션 ID (선택사항)", value="", key="streaming_collection_id",
+                                        help="특정 컬렉션의 데이터를 사용하려면 입력하세요")
+        
+        st.info("💡 답변이 생성되는 대로 실시간으로 표시됩니다. ChatGPT와 같은 경험을 제공합니다.")
+        
+        # 디버깅용 테스트 버튼
+        if st.button("🧪 스트리밍 엔드포인트 테스트", key="test_streaming"):
+            with st.spinner("테스트 중..."):
+                test_result = test_streaming_endpoint()
+                if test_result:
+                    st.success("✅ 스트리밍 엔드포인트 연결 성공")
+                else:
+                    st.error("❌ 스트리밍 엔드포인트 연결 실패")
 
     # Display chat history with loading state
     chat_container = st.container()
@@ -830,19 +1075,19 @@ c
     input_key = f"question_input_{len(st.session_state.chat_messages)}"
 
     question = st.text_area(
-        "",
-        placeholder="💡 Ask me anything about your documents...\n\n📝 Press Enter for new lines",
+        "질문 입력",
+        placeholder="💡 질문을 입력하세요... (실시간 스트리밍 답변)\n\n📝 Enter로 새 줄 생성, 전송 버튼으로 질문 제출",
         height=100,
         key=input_key,
         label_visibility="collapsed",
-        help="💡 Press Enter to create new lines. Click Send to submit.",
+        help="💡 실시간으로 답변이 생성되어 표시됩니다. Enter로 새 줄을 만들고 전송 버튼을 눌러주세요.",
         disabled=st.session_state.is_processing
     )
 
     # Send button with enhanced loading state
-    button_text = "🚀 Send Message"
+    button_text = "🌊 스트리밍 전송"
     if st.session_state.is_processing:
-        button_text = '<span class="enhanced-loading-dots"><span></span><span></span><span></span></span> Processing...'
+        button_text = '<span class="enhanced-loading-dots"><span></span><span></span><span></span></span> 스트리밍 중...'
 
     send_button_clicked = st.button(button_text, key="send_button", use_container_width=True,
                                     disabled=st.session_state.is_processing)
@@ -866,114 +1111,125 @@ c
             # Show progress bar (only once)
             progress_placeholder = st.empty()
 
-            # Process AI response with progress simulation
+            # Process AI response with streaming
             ai_response = ""
+            response_container = st.empty()
+            status_container = st.empty()
 
             try:
-                # Simulate progress updates
-                progress_values = [10, 25, 40, 55, 70, 85, 95, 100]
-                progress_statuses = [
-                    "🤖 AI is analyzing your question... ",
-                    "📚 Searching through documents...",
-                    "🧠 Processing information...",
-                    "💭 Generating response...",
-                    "✨ Almost ready...",
-                    "🎯 Finalizing answer..."
-                ]
-
-                # Start progress simulation
-                for i, progress in enumerate(progress_values[:-1]):
-                    status_text = progress_statuses[i % len(progress_statuses)]
-                    progress_placeholder.markdown(f"""
-                    <div class="progress-container">
-                        <div class="progress-text">Processing: {progress}%</div>
-                        <div class="progress-bar">
-                            <div class="progress-fill" style="width: {progress}%;"></div>
+                # 스트리밍 응답 처리
+                print(f"🚀 스트리밍 시작: {question}")
+                streaming_success = False
+                data_count = 0
+                
+                for data in stream_chat_response(question, tenant_id or None, collection_id or None):
+                    data_count += 1
+                    streaming_success = True
+                    print(f"📨 받은 데이터 #{data_count}: {data}")
+                    
+                    if data.get("status") == "searching":
+                        status_container.markdown(f"""
+                        <div class="streaming-status searching">
+                            🔍 {data.get("message", "관련 문서를 검색 중입니다...")}
                         </div>
-                        <div class="progress-status-dynamic">
-                            {status_text}<span class="dynamic-dots"></span>
+                        """, unsafe_allow_html=True)
+                        
+                    elif data.get("status") == "generating":
+                        status_container.markdown(f"""
+                        <div class="streaming-status generating">
+                            🤖 {data.get("message", "AI가 답변을 생성 중입니다...")}
                         </div>
+                        """, unsafe_allow_html=True)
+                        
+                    elif "content" in data:
+                        # 스트리밍 콘텐츠 추가
+                        ai_response += data["content"]
+                        response_container.markdown(f"""
+                        <div class="streaming-response">
+                            <div class="streaming-text">{ai_response}</div>
+                        </div>
+                        """, unsafe_allow_html=True)
+                        
+                    elif data.get("status") == "completed":
+                        # 완료 시 타이핑 커서 제거
+                        response_container.markdown(f"""
+                        <div class="streaming-response">
+                            <div class="streaming-text no-cursor">{ai_response}</div>
+                        </div>
+                        """, unsafe_allow_html=True)
+                        status_container.markdown(f"""
+                        <div class="streaming-status completed">
+                            ✅ {data.get("message", "스트리밍 답변이 완료되었습니다!")}
+                        </div>
+                        """, unsafe_allow_html=True)
+                        time.sleep(0.5)
+                        break
+                        
+                    elif "error" in data:
+                        ai_response = f"❌ {data['error']}"
+                        status_container.markdown(f"""
+                        <div class="streaming-status error">
+                            ❌ 오류: {data['error']}
+                        </div>
+                        """, unsafe_allow_html=True)
+                        break
+                
+                # 스트리밍이 실패한 경우 폴백
+                print(f"🔍 스트리밍 결과: success={streaming_success}, data_count={data_count}")
+                if not streaming_success or data_count == 0:
+                    print("⚠️ 스트리밍 실패, 동기 방식으로 폴백")
+                    status_container.markdown(f"""
+                    <div class="streaming-status generating">
+                        🔄 스트리밍 실패, 동기 방식으로 전환 중...
                     </div>
                     """, unsafe_allow_html=True)
-                    time.sleep(0.4)  # Simulate processing time
-
-                # Use langchain endpoint
-                resp = requests.post(LANGCHAIN_ENDPOINT, json={"question": question})
-
-                if resp.ok:
-                    ai_response = resp.json().get("answer", "").replace("**", "")
-                    # Final progress update
-                    progress_placeholder.markdown(f"""
-                    <div class="progress-container">
-                        <div class="progress-text">Processing: 100%</div>
-                        <div class="progress-bar">
-                            <div class="progress-fill" style="width: 100%;"></div>
+                    
+                    # 동기 방식으로 폴백
+                    resp = requests.post(LANGCHAIN_ENDPOINT, json={"question": question})
+                    if resp.ok:
+                        ai_response = resp.json().get("answer", "").replace("**", "")
+                        response_container.markdown(f"""
+                        <div class="streaming-response">
+                            <div class="streaming-text no-cursor">{ai_response}</div>
                         </div>
-                        <div class="progress-status-dynamic">✅ Response ready!</div>
-                    </div>
-                    """, unsafe_allow_html=True)
-                    time.sleep(0.5)
-                else:
-                    ai_response = "❌ Failed to process your question. Please try again."
-                    progress_placeholder.markdown(f"""
-                    <div class="progress-container">
-                        <div class="progress-text">Processing: 100%</div>
-                        <div class="progress-bar">
-                            <div class="progress-fill" style="width: 100%;"></div>
+                        """, unsafe_allow_html=True)
+                        status_container.markdown(f"""
+                        <div class="streaming-status completed">
+                            ✅ 동기 방식으로 답변 완료
                         </div>
-                        <div class="progress-status-dynamic">❌ Error occurred</div>
-                    </div>
-                    """, unsafe_allow_html=True)
+                        """, unsafe_allow_html=True)
+                    else:
+                        ai_response = "❌ 답변 생성에 실패했습니다."
+                        status_container.markdown(f"""
+                        <div class="streaming-status error">
+                            ❌ 답변 생성 실패
+                        </div>
+                        """, unsafe_allow_html=True)
 
             except Exception as e:
+                print(f"💥 스트리밍 처리 중 예외: {str(e)}")
                 ai_response = f"🔌 Connection error: {str(e)}"
-                progress_placeholder.markdown(f"""
-                <div class="progress-container">
-                    <div class="progress-text">Processing: 100%</div>
-                    <div class="progress-bar">
-                        <div class="progress-fill" style="width: 100%;"></div>
-                    </div>
-                    <div class="progress-status-dynamic">❌ Connection error</div>
+                status_container.markdown(f"""
+                <div class="streaming-status error">
+                    ❌ 연결 오류: {str(e)}
                 </div>
                 """, unsafe_allow_html=True)
 
-            # Add AI response to chat history with typing effect
-            ai_message = {
-                'role': 'assistant',
-                'content': add_newline_before_numbered_list(ai_response),
-                'timestamp': datetime.datetime.now().strftime("%H:%M")
-            }
-            st.session_state.chat_messages.append(ai_message)
+            # Add AI response to chat history
+            if ai_response:
+                ai_message = {
+                    'role': 'assistant',
+                    'content': add_newline_before_numbered_list(ai_response),
+                    'timestamp': datetime.datetime.now().strftime("%H:%M")
+                }
+                st.session_state.chat_messages.append(ai_message)
+            
             st.session_state.is_processing = False
 
-            # Clear progress container
+            # Clear progress and status containers
             progress_placeholder.empty()
-
-            # Add typing effect script for the new message
-            st.markdown(f"""
-            <script>
-            // Apply typing effect to the latest AI message
-            setTimeout(() => {{
-                const latestMessage = document.querySelector('#ai-message-{len(st.session_state.chat_messages) - 1}');
-                if (latestMessage) {{
-                    const fullText = latestMessage.textContent;
-                    latestMessage.textContent = '';
-                    latestMessage.classList.add('message-typing');
-                    
-                    let i = 0;
-                    const timer = setInterval(() => {{
-                        if (i < fullText.length) {{
-                            latestMessage.textContent += fullText.charAt(i);
-                            i++;
-                        }} else {{
-                            clearInterval(timer);
-                            latestMessage.classList.remove('message-typing');
-                        }}
-                    }}, 30);
-                }}
-            }}, 100);
-            </script>
-            """, unsafe_allow_html=True)
+            status_container.empty()
+            response_container.empty()
 
             # Refresh to show new messages
             st.rerun()
@@ -981,8 +1237,12 @@ c
     # Clear chat button
     if st.session_state.chat_messages:
         col1, col2, col3 = st.columns([1, 1, 1])
+        with col1:
+            st.info("💬 실시간 스트리밍 채팅")
+        with col2:
+            st.info(f"📊 총 {len(st.session_state.chat_messages)}개 메시지")
         with col3:
-            if st.button("🗑️ Clear Chat", key="clear_chat"):
+            if st.button("🗑️ 채팅 지우기", key="clear_chat"):
                 st.session_state.chat_messages = []
                 st.rerun()
 
@@ -997,3 +1257,6 @@ with tab2:
 
 with tab3:
     show_langgraph_monitor()
+
+with tab4:
+    show_ai_agent()
